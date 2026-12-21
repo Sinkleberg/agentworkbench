@@ -97,7 +97,7 @@ curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/js
 | `kind` | Defaults to `todo` |
 | `check` | Optional machine check as a JSON **string**, see [Briefing and checks](briefing-and-checks.md#checks). When it passes, the task is ticked off automatically |
 
-Returns `{"id": 42}`. Tasks created through the API are marked as coming from an agent and appear in the **inbox** until a person accepts, finishes or discards them.
+Returns `{"id": 42}`. Tasks created through the API are marked as coming from an agent and go straight onto the board.
 
 ### `PATCH /api/todos/{id}`
 
@@ -182,6 +182,7 @@ These are used by the web interface and need a signed-in browser session, not a 
 |---|---|
 | `GET /briefing` | The briefing page |
 | `GET /push/key`, `POST /push/subscribe`, `POST /push/test` | Register a device for push notifications and send a test |
+| `POST /api/push` | Send a push notification to all devices: `{"title","body","url"}`, `url` must be a path such as `/p/<slug>` |
 | `GET /passkey/register/options`, `POST /passkey/register/verify`, `POST /passkey/{id}/delete` | Add and remove passkeys |
 | `GET /passkey/login/options`, `POST /passkey/login/verify` | Passkey sign-in (public) |
 | `GET /sw.js` | The service worker (public) |

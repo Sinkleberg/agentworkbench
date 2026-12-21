@@ -67,25 +67,10 @@ def test_admin_project_and_token_flow(client):
     assert other.get("/api/overview", headers={"Authorization": "Bearer nope"}).status_code == 401
 
 
-def test_agent_todo_lands_in_inbox_until_seen(client):
+def test_agent_todo_goes_straight_to_the_board(client):
     html = client.get("/").text
-    assert "Write docs" in html
-    tid = int(html.split("/t/")[1].split("/")[0])
-    client.post(f"/t/{tid}/seen", data={"next": "/"})
-    assert "Neue Aufgaben" not in client.get("/").text
-
-
-def test_inbox_item_can_be_marked_finished(client):
-    other = TestClient(app, follow_redirects=False)
-    token = client.post("/admin/tokens", data={"name": "t2"}).text.split('class="token">')[1].split("<")[0]
-    r = other.post("/api/projects/demo-app/todos", json={"text": "Already done thing"},
-                   headers={"Authorization": f"Bearer {token}"})
-    tid = r.json()["id"]
-    assert "Already done thing" in client.get("/").text
-    client.post(f"/t/{tid}/finished", data={"next": "/"})
-    html = client.get("/p/demo-app").text
-    assert "Already done thing" in html
-    assert f"/t/{tid}/" not in client.get("/").text  # finished: no longer an open task or inbox entry
+    assert "Write docs" in html and 'class="card"' in html
+    assert "/seen" not in html and "/finished" not in html
 
 
 def test_patch_project_and_multiple_notes(client):
@@ -220,6 +205,33 @@ def test_markdown_import_and_json_export(client):
     assert {t["text"] for t in data["todos"] if t["project"] == "imported"} == {"open task", "finished task"}
 
 
+def test_json_reimport_restores_without_duplicates(client):
+    import json
+    client.post("/p/imported/live", data={"live": "1"})
+    backup = client.get("/admin/export.json").json()
+    tid = next(t["id"] for t in backup["todos"] if t["project"] == "imported")
+    for t in backup["todos"]:
+        if t["id"] == tid:
+            t["short"] = "Kurz"
+    client.post("/admin/import.json", files={"file": ("b.json", json.dumps(backup), "application/json")})
+    data = client.get("/admin/export.json").json()
+    mine = [t for t in data["todos"] if t["project"] == "imported"]
+    assert len(mine) == len([t for t in backup["todos"] if t["project"] == "imported"])
+    assert any(t["short"] == "Kurz" for t in mine)
+    assert next(p for p in data["projects"] if p["slug"] == "imported")["live"] == 1
+    client.post("/p/imported/live", data={})
+
+
+def test_invalid_prio_is_rejected(client):
+    token = client.post("/admin/tokens", data={"name": "t4"}).text.split('class="token">')[1].split("<")[0]
+    h = {"Authorization": f"Bearer {token}"}
+    other = TestClient(app, follow_redirects=False)
+    assert other.post("/api/projects/demo-app/todos", json={"text": "x", "prio": 4}, headers=h).status_code == 422
+    tid = other.post("/api/projects/demo-app/todos", json={"text": "x"}, headers=h).json()["id"]
+    assert other.patch(f"/api/todos/{tid}", json={"prio": 0}, headers=h).status_code == 422
+    assert client.get("/").status_code == 200
+
+
 def test_settings_roundtrip(client):
     client.post("/admin/settings", data={
         "site_title": "My Board", "language": "en", "areas": "Work\nHome", "dormant_days": 30,
@@ -281,7 +293,7 @@ class SoftAuthenticator:
         from cryptography.hazmat.primitives.asymmetric import ec
 
         self.key = ec.generate_private_key(ec.SECP256R1())
-        self.cred_id = b"cred-" + hashlib.sha256(rp_id.encode()).digest()[:10]
+        self.cred_id = b"cred-" + os.urandom(10)
         self.rp_hash = hashlib.sha256(rp_id.encode()).digest()
         self.count = 0
 
@@ -357,3 +369,47 @@ def test_project_page_has_tabs(client):
     page = client.get("/p/demo-app").text
     for name in ("tasks", "notes", "docs", "log"):
         assert f'data-ptab-link="{name}"' in page and f'data-ptab="{name}"' in page
+
+
+def test_password_login_emergency_switch(client):
+    import db as database
+    import settings as cfg
+
+    # With 0 passkeys, cannot disable password login
+    r = client.post("/admin/settings", data={"site_title": "Test", "password_login_disabled": "1"})
+    assert r.status_code == 303
+    assert cfg.get("password_login_disabled") == "0"
+
+    # Register 2 passkeys
+    for i in (1, 2):
+        dev = SoftAuthenticator()
+        opts = client.get("/passkey/register/options").json()
+        assert client.post("/passkey/register/verify", json={"credential": dev.register(opts["challenge"]), "name": f"Key{i}"}).status_code == 200
+
+    # Now disabling password login works
+    assert client.post("/admin/settings", data={"site_title": "Test", "password_login_disabled": "1"}).status_code == 303
+    assert cfg.get("password_login_disabled") == "1"
+
+    anon = TestClient(app, follow_redirects=False)
+    login_html = anon.get("/login").text
+    assert 'name="password"' not in login_html
+    assert anon.post("/login", data={"password": "testpassword123"}).status_code == 403
+
+    # Recovery script re-enables password login
+    from scripts.enable_password_login import main as recover_main
+    import sys
+    old_argv = sys.argv
+    try:
+        sys.argv = ["enable_password_login.py", database.DB_PATH]
+        assert recover_main() == 0
+    finally:
+        sys.argv = old_argv
+    cfg._cache.clear()
+    assert cfg.get("password_login_disabled") == "0"
+
+    # Re-enable disable-switch, then delete one passkey -> auto re-enables password login
+    assert client.post("/admin/settings", data={"site_title": "Test", "password_login_disabled": "1"}).status_code == 303
+    assert cfg.get("password_login_disabled") == "1"
+    pid = int(client.get("/admin/settings").text.split("/passkey/")[1].split("/")[0])
+    assert client.post(f"/passkey/{pid}/delete").status_code == 204
+    assert cfg.get("password_login_disabled") == "0"
